@@ -391,8 +391,11 @@ func RegisterTenantRoutes(router fiber.Router) {
 
 	// 3. Consume/Accept Invitation Token (Requires generic User Auth, NO specific Org Context)
 	// Notice we use the base router here, NOT the `tenant` group, because the user isn't in the org yet!
+	// In backend/internal/routes/tenant.go
 	router.Post("/workspaces/invites/accept", middleware.ProtectedRoute(), func(c *fiber.Ctx) error {
-		ctx := c.UserContext()
+		ctx, cancel := context.WithTimeout(c.UserContext(), 5*time.Second)
+		defer cancel()
+
 		userId := c.Locals("userId").(string)
 
 		var req struct {
@@ -402,34 +405,49 @@ func RegisterTenantRoutes(router fiber.Router) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Missing invitation token"})
 		}
 
-		// Begin Transaction: Verify -> Insert Member -> Burn Token
+		// Begin atomic execution layer to prevent race conditions
 		tx, err := database.Pool.Begin(ctx)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Transaction failed"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to initialize secure transaction context"})
 		}
 		defer tx.Rollback(ctx)
 
 		var orgId, role string
 		var expiresAt time.Time
-		err = tx.QueryRow(ctx, `SELECT organization_id, role, expires_at FROM organization_invitations WHERE token = $1`, req.Token).Scan(&orgId, &role, &expiresAt)
 
+		// Check token existence and expiration tracking window
+		query := `SELECT organization_id, role, expires_at FROM organization_invitations WHERE token = $1`
+		err = tx.QueryRow(ctx, query, req.Token).Scan(&orgId, &role, &expiresAt)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Invalid or non-existent invitation token"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Invalid or expired workspace signature token"})
 		}
+
 		if time.Now().After(expiresAt) {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Invitation token has expired"})
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "This invitation link has expired"})
 		}
 
-		// Insert user into the organization!
-		_, err = tx.Exec(ctx, `INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, orgId, userId, role)
+		// Bind user to organization with conflict safety
+		_, err = tx.Exec(ctx, `
+            INSERT INTO organization_memberships (organization_id, user_id, role) 
+            VALUES ($1, $2, $3) 
+            ON CONFLICT (organization_id, user_id) DO NOTHING`, orgId, userId, role)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to map user to tenant workspace"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to secure organizational identity binding"})
 		}
 
-		// Burn the token so it can never be used again
-		_, _ = tx.Exec(ctx, `DELETE FROM organization_invitations WHERE token = $1`, req.Token)
+		// Burn token to enforce single-use integrity
+		_, err = tx.Exec(ctx, `DELETE FROM organization_invitations WHERE token = $1`, req.Token)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to burn token sequence context"})
+		}
 
-		_ = tx.Commit(ctx)
-		return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Welcome to the team! Workspace access granted."})
+		if err := tx.Commit(ctx); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Transaction commit exception encountered"})
+		}
+
+		return c.Status(fiber.StatusOK).JSON(fiber.Map{
+			"message":      "Welcome to the team! Workspace access granted.",
+			"redirect_org": orgId,
+		})
 	})
 }

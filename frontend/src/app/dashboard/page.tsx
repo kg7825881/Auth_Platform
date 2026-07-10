@@ -3,6 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { api } from '../../lib/api';
+import { useRouter } from 'next/navigation';
+import { User } from '@/lib/types';
 
 export default function DashboardPage() {
   const [profileData, setProfileData] = useState<any>(null);
@@ -43,28 +45,25 @@ export default function DashboardPage() {
   const [inviteRole, setInviteRole] = useState('member');
   const [testAcceptToken, setTestAcceptToken] = useState('');
 
+  const router = useRouter();
+
+  
   // --- NATIVE AUTHENTICATION FLOW ---
   // The component immediately attempts to fetch data.
   // If the user is unauthenticated, the api.ts Axios interceptor will automatically
   // catch the 401 error and redirect them back to the /login page.
-  useEffect(() => {
-    initDashboard();
-  }, []);
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
 
-  const initDashboard = async () => {
-    await fetchSecureProfile();
-    await fetchActiveSessions();
-    await fetchWorkspaces();
-  };
 
-  const fetchSecureProfile = async () => {
+  async function fetchSecureProfile() {
     try {
       const res = await api.get('/users/me');
       setProfileData(res.data);
     } catch (err: any) {
       setError('Failed to load protected session information matrix.');
     }
-  };
+  }
 
   const fetchActiveSessions = async () => {
     try {
@@ -230,6 +229,40 @@ export default function DashboardPage() {
     }
   };
 
+  const initDashboard = async () => {
+    try {
+      const res = await api.get('/users/me');
+      const userData = res.data.authenticated_ctx as User;
+      
+      setUser(userData); 
+      setProfileData(res.data);
+      
+      // ✅ RBAC Frontend Route Protection
+      if (userData && userData.role !== 'admin') {
+        router.push('/dashboard/unauthorized');
+        return; // Stop execution after redirect
+      }
+
+      await fetchWorkspaces();
+      await fetchActiveSessions();
+      
+      setLoading(false); // Only set loading to false if we stay on this page
+    } catch (err) {
+      console.error("Failed to load dashboard", err);
+      setLoading(false); // Ensure loading stops even on error
+      // If unauthorized, the interceptor might redirect, but let's be safe:
+      router.push('/login'); 
+    }
+  };
+
+  useEffect(() => {
+    initDashboard();
+  }, []);
+
+  if (loading) {
+    return <div>Decoding Security Claims...</div>;
+  }
+
   // Native Loading Guard
   if (error) return <div className="text-center p-20 text-red-500">{error}</div>;
   if (!profileData) return <div className="min-h-screen bg-gray-900 flex items-center justify-center text-indigo-400 font-bold">Decoding Security Claims...</div>;
@@ -289,19 +322,23 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <button
-          onClick={async () => {
-            try {
-              const res = await api.get('/workspaces/rbac-test');
-              alert(JSON.stringify(res.data, null, 2));
-            } catch (err: any) {
-              alert("RBAC Blocked: " + (err.response?.data?.error || "Unknown error"));
-            }
-          }}
-          className="px-4 py-2 bg-indigo-950/40 hover:bg-indigo-600 border border-indigo-500/30 text-indigo-400 hover:text-white rounded-lg font-bold text-sm transition"
-        >
-          Test RBAC Engine
-        </button>
+        {/* Only render this if the user is an admin */}
+        {user?.role === 'admin' && (
+          <button
+            onClick={async () => {
+              try {
+                const res = await api.get('/workspaces/rbac-test');
+                alert("Success: " + JSON.stringify(res.data, null, 2));
+              } catch (err: any) {
+                // This will now only happen if an admin hits a route specifically designed for 'super-admin'
+                alert("RBAC Blocked: " + (err.response?.data?.error || "Unknown error"));
+              }
+            }}
+            className="px-4 py-2 bg-indigo-950/40 hover:bg-indigo-600 border border-indigo-500/30 text-indigo-400 hover:text-white rounded-lg font-bold text-sm transition"
+          >
+            Test RBAC Engine
+          </button>
+        )}
 
         {/* Identity Matrix Grid */}
         <div className="bg-gray-800 p-8 rounded-xl border border-gray-700 space-y-4">

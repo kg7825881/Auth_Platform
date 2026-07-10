@@ -37,6 +37,8 @@ func main() {
 	apiV1 := app.Group("/api/v1")
 	routes.RegisterAuthRoutes(apiV1)
 	routes.RegisterTenantRoutes(apiV1)
+	routes.SetupOnboardingRoutes(apiV1)
+	apiV1.Post("/instances", routes.CreateAuthInstanceHandler)
 
 	app.Get("/api/v1/health", func(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{

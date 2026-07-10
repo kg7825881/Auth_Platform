@@ -17,6 +17,7 @@ type User struct {
 	IsVerified          bool      `json:"is_verified"`
 	MFAEnabled          bool      `json:"mfa_enabled"`
 	OnboardingCompleted bool      `json:"onboarding_completed"`
+	Role                string    `json:"role"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }

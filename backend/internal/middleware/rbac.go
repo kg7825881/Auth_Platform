@@ -5,51 +5,58 @@ import (
 	"github.com/kg7825881/clerk-clone/internal/database"
 )
 
-// RequireOrgRole intercepts requests, reads the active workspace cookie,
-// and validates the user's role against the permitted roles for that endpoint.
-func RequireOrgRole(allowedRoles ...string) fiber.Handler {
+// RequireRole checks if the authenticated user has the necessary role
+func RequireRole(requiredRole string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		ctx := c.Context()
 		userId := c.Locals("userId").(string)
 
-		// 1. Extract the active tenant context from the browser cookies
+		var userRole string
+		err := database.Pool.QueryRow(c.UserContext(), "SELECT role FROM users WHERE id = $1", userId).Scan(&userRole)
+
+		if err != nil || userRole != requiredRole {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "Access denied: insufficient permissions",
+			})
+		}
+
+		return c.Next()
+	}
+}
+
+// RequireOrgRole checks for roles within a specific organization context
+func RequireOrgRole(allowedRoles ...string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		// 1. Get the orgId from the session/context
 		orgId := c.Cookies("active_org_context")
 		if orgId == "" {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"error": "No active workspace context selected. Please select an organization.",
-			})
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "No active workspace context"})
 		}
 
-		// 2. Query PostgreSQL to verify the user is actually a member of this org
-		// and retrieve their specific role authorization tag.
+		// 2. Query the database to check the user's role in this specific org
+		userId := c.Locals("userId").(string)
 		var role string
-		query := `SELECT role FROM organization_memberships WHERE user_id = $1 AND organization_id = $2`
-		err := database.Pool.QueryRow(ctx, query, userId, orgId).Scan(&role)
+		err := database.Pool.QueryRow(c.UserContext(),
+			"SELECT role FROM organization_memberships WHERE user_id = $1 AND organization_id = $2",
+			userId, orgId).Scan(&role)
 
 		if err != nil {
-			// If no row is found, they are either not a member, or the org was deleted
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"error": "Workspace membership invalid or revoked.",
-			})
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Access denied to this workspace"})
 		}
 
-		// 3. RBAC Check: Does their role match any of the allowed roles for this route?
-		hasAccess := false
-		for _, allowed := range allowedRoles {
-			if role == allowed {
-				hasAccess = true
+		// 3. Check if the user's role is in the allowed list
+		isAllowed := false
+		for _, r := range allowedRoles {
+			if role == r {
+				isAllowed = true
 				break
 			}
 		}
 
-		if !hasAccess {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"error": "RBAC Guard: Your current workspace role (" + role + ") lacks permission for this action.",
-			})
+		if !isAllowed {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Insufficient workspace permissions"})
 		}
 
-		// 4. Verification Passed: Inject the org ID and Role into local context
-		// so the final route handler can use them without querying the DB again!
+		// 4. Inject into context for later use
 		c.Locals("orgId", orgId)
 		c.Locals("orgRole", role)
 

@@ -21,6 +21,9 @@ type Config struct {
 	RedisURL                 string
 	GoogleClientID           string
 	GoogleClientSecret       string
+	WhapiAPIKey              string
+	FrontendURL              string // NEW: Base URL for dynamic ZITADEL OIDC Redirect URIs
+	OTPExpirationMinutes     int    // NEW: TTL for cached 6-digit verification codes
 }
 
 // Envs holds the parsed configuration properties globally in memory
@@ -37,6 +40,12 @@ func LoadConfig() {
 		expireMin = 15
 	}
 
+	// NEW: Parse OTP expiration with a strict 5-minute default for security
+	otpExpireMin, err := strconv.Atoi(getEnv("OTP_EXPIRATION_MINUTES", "5"))
+	if err != nil {
+		otpExpireMin = 5
+	}
+
 	Envs = &Config{
 		ProjectName:              getEnv("PROJECT_NAME", "Clerk-Clone B2B Core"),
 		Port:                     getEnv("PORT", ":8000"),
@@ -50,6 +59,9 @@ func LoadConfig() {
 		RedisURL:                 getEnv("REDIS_URL", "localhost:6379"),
 		GoogleClientID:           getEnv("GOOGLE_CLIENT_ID", ""),
 		GoogleClientSecret:       getEnv("GOOGLE_CLIENT_SECRET", ""),
+		WhapiAPIKey:              getEnv("WHAPI_API_KEY", ""),
+		FrontendURL:              getEnv("FRONTEND_URL", "http://localhost:3000"), // Default to local React dev server
+		OTPExpirationMinutes:     otpExpireMin,
 	}
 
 	// Fail fast if critical security parameters are missing
@@ -58,6 +70,8 @@ func LoadConfig() {
 	}
 }
 
+// getEnv retrieves the value of the environment variable named by the key.
+// It returns the fallback value if the variable is not present.
 func getEnv(key, fallback string) string {
 	if value, exists := os.LookupEnv(key); exists {
 		return value

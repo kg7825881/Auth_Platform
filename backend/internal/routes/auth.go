@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
@@ -71,7 +72,7 @@ func RegisterAuthRoutes(router fiber.Router) {
 		return c.Redirect(url, fiber.StatusTemporaryRedirect)
 	})
 
-	// 2. The Core Callback Handler & JIT Provisioning Engine
+	// 2. The Core Callback Handler & JIT Provisioning Engine (Fixed for MFA compatibility)
 	auth.Get("/callback/google", func(c *fiber.Ctx) error {
 		ctx := c.UserContext()
 
@@ -107,30 +108,62 @@ func RegisterAuthRoutes(router fiber.Router) {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to parse Google profile data"})
 		}
 
-		// Step 4: The Database Upsert (JIT Provisioning)
-		// If the email exists, we update their details. If not, we insert a brand new user instantly!
+		// 🎯 Step 4: Check if the user already exists locally
 		var userId string
+		var oldDbId string // ← track whatever is currently in DB
+		checkErr := database.Pool.QueryRow(ctx, "SELECT id FROM users WHERE email = $1", googleUser.Email).Scan(&userId)
+		oldDbId = userId // ← save it before we potentially overwrite userId
+
+		if checkErr != nil || strings.HasPrefix(userId, "usr_") {
+			randomPassword := fmt.Sprintf("Gx%d-sso-%d-Kz!", time.Now().UnixNano(), time.Now().Unix())
+			zUser, err := zitadel.ProvisionUser(ctx, googleUser.Email, randomPassword)
+			if err != nil {
+				fmt.Printf("❌ ProvisionUser failed for %s: %v\n", googleUser.Email, err)
+				existingUser, lookupErr := zitadel.GetUserByEmail(ctx, googleUser.Email)
+				if lookupErr != nil {
+					fmt.Printf("❌ GetUserByEmail also failed for %s: %v\n", googleUser.Email, lookupErr)
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+						"error": "Failed to provision or recover shadow identity context",
+					})
+				}
+				userId = existingUser.ID
+			} else {
+				userId = zUser.ID
+			}
+		}
+
+		// Step 5: Clean up FK rows tied to the old broken usr_ ID BEFORE the upsert
+		// Use oldDbId here — userId may already be the new Zitadel ID at this point
+		if oldDbId != "" && strings.HasPrefix(oldDbId, "usr_") {
+			fmt.Printf("🧹 Cleaning up orphaned rows for old ID: %s\n", oldDbId)
+			_, _ = database.Pool.Exec(ctx, `DELETE FROM user_sessions WHERE user_id = $1`, oldDbId)
+			_, _ = database.Pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, oldDbId)
+			_, _ = database.Pool.Exec(ctx, `DELETE FROM mfa_recovery_codes WHERE user_id = $1`, oldDbId)
+		}
+
+		// Step 6: The Database Upsert (JIT Provisioning)
 		upsertQuery := `
             INSERT INTO users (id, email, first_name, last_name, is_verified, onboarding_completed, created_at, updated_at) 
             VALUES ($1, $2, $3, $4, TRUE, TRUE, NOW(), NOW()) 
             ON CONFLICT (email) 
-            DO UPDATE SET first_name = $3, last_name = $4, updated_at = NOW() 
+            DO UPDATE SET 
+                id = EXCLUDED.id,
+                first_name = EXCLUDED.first_name,
+                last_name = EXCLUDED.last_name,
+                updated_at = NOW() 
             RETURNING id`
 
-		// Generate a new ID just in case it's an insert
-		newUserId := fmt.Sprintf("usr_%d", time.Now().UnixNano())
-
-		err = database.Pool.QueryRow(ctx, upsertQuery, newUserId, googleUser.Email, googleUser.FirstName, googleUser.LastName).Scan(&userId)
+		err = database.Pool.QueryRow(ctx, upsertQuery, userId, googleUser.Email, googleUser.FirstName, googleUser.LastName).Scan(&userId)
 		if err != nil {
+			fmt.Printf("❌ Upsert failed: %v\n", err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to synchronize federated identity"})
 		}
 
-		// Step 5: Issue the platform cookies and bypass the password logic!
+		// Step 7: Issue the platform cookies
 		if err := GenerateLocalToken(c, userId, googleUser.Email); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to handle security vectors"})
 		}
 
-		// Hand-off complete! Redirect them straight to the secure dashboard.
 		return c.Redirect("http://localhost:3000/dashboard", fiber.StatusFound)
 	})
 
@@ -242,10 +275,19 @@ func RegisterAuthRoutes(router fiber.Router) {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 
-		user.IsVerified = true
+		user.IsVerified = false
 
-		query := `INSERT INTO users (id, email, is_verified, mfa_enabled, created_at, updated_at) 
-                  VALUES ($1, $2, $3, $4, $5, $6)`
+		// 🎯 FIX: Converted to an UPSERT (ON CONFLICT) to safely handle existing emails
+		// This ensures if the email exists, we don't crash. We just overwrite the old ID
+		// with the new Zitadel ID and set them as verified.
+		query := `
+            INSERT INTO users (id, email, is_verified, mfa_enabled, created_at, updated_at) 
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (email) 
+            DO UPDATE SET 
+                id = EXCLUDED.id,
+                is_verified = EXCLUDED.is_verified,
+                updated_at = CURRENT_TIMESTAMP`
 
 		_, err = database.Pool.Exec(ctx, query, user.ID, user.Email, user.IsVerified, user.MFAEnabled, user.CreatedAt, user.UpdatedAt)
 		if err != nil {
@@ -280,6 +322,13 @@ func RegisterAuthRoutes(router fiber.Router) {
 		)
 		if err != nil {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Your user profile context has not synchronized."})
+		}
+
+		if !user.IsVerified {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "Email not verified. Please check your inbox and click the verification link.",
+				"code":  "UNVERIFIED_EMAIL",
+			})
 		}
 
 		// 🎯 THE ADAPTIVE MFA INTERCEPTOR: Intelligent Device Recognition
@@ -344,12 +393,12 @@ func RegisterAuthRoutes(router fiber.Router) {
 		// 🎯 NEW: Upgraded query to pull full profile data, including onboarding status
 		var user models.User
 		query := `
-			SELECT id, email, first_name, last_name, is_verified, mfa_enabled, onboarding_completed, created_at, updated_at 
+			SELECT id, email, first_name, last_name, is_verified, mfa_enabled, onboarding_completed, created_at, updated_at, role 
 			FROM users 
 			WHERE id = $1`
 
 		err := database.Pool.QueryRow(ctx, query, userId).Scan(
-			&user.ID, &user.Email, &user.FirstName, &user.LastName, &user.IsVerified, &user.MFAEnabled, &user.OnboardingCompleted, &user.CreatedAt, &user.UpdatedAt,
+			&user.ID, &user.Email, &user.FirstName, &user.LastName, &user.IsVerified, &user.MFAEnabled, &user.OnboardingCompleted, &user.CreatedAt, &user.UpdatedAt, &user.Role,
 		)
 
 		if err != nil {
@@ -361,6 +410,7 @@ func RegisterAuthRoutes(router fiber.Router) {
 			"authenticated_ctx": fiber.Map{
 				"user_id":              user.ID,
 				"email":                user.Email,
+				"role":                 user.Role,
 				"first_name":           user.FirstName,
 				"last_name":            user.LastName,
 				"onboarding_completed": user.OnboardingCompleted,
@@ -808,6 +858,188 @@ func RegisterAuthRoutes(router fiber.Router) {
 
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Multi-Factor Authentication disabled successfully"})
 	})
+
+	// 🎯 14. Zitadel Webhook Listener (Event Sync)
+	// Zitadel will send a POST request here when specific events happen (like Email Verification)
+	auth.Post("/webhooks/zitadel", func(c *fiber.Ctx) error {
+		ctx := c.UserContext()
+
+		// 1. Parse the incoming webhook payload from Zitadel
+		var payload struct {
+			EventType string `json:"event_type"`
+			UserID    string `json:"user_id"`
+		}
+
+		if err := c.BodyParser(&payload); err != nil {
+			return c.Status(fiber.StatusBadRequest).SendString("Invalid webhook payload")
+		}
+
+		// 2. Listen specifically for the email verification event
+		if payload.EventType == "user.human.email.verified" { // Note: exact string depends on Zitadel version
+
+			query := `UPDATE users SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`
+			_, err := database.Pool.Exec(ctx, query, payload.UserID)
+
+			if err != nil {
+				fmt.Printf("❌ WEBHOOK SYNC ERROR: Failed to update verification status for %s: %v\n", payload.UserID, err)
+				return c.Status(fiber.StatusInternalServerError).SendString("Database sync failed")
+			}
+
+			fmt.Printf("✅ WEBHOOK SUCCESS: User %s has been verified!\n", payload.UserID)
+		}
+
+		// Always return 200 OK so Zitadel knows the webhook was received
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	// 🎯 15. Initiate Password Reset
+	auth.Post("/forgot-password", func(c *fiber.Ctx) error {
+		ctx := c.UserContext()
+
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := c.BodyParser(&req); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+		}
+
+		// 1. Grab the User ID from the local database
+		var userId string
+		err := database.Pool.QueryRow(ctx, "SELECT id FROM users WHERE email = $1", req.Email).Scan(&userId)
+		if err != nil {
+			// Security Best Practice: Do not reveal if the email exists. Just log it and return 200 OK.
+			fmt.Printf("Forgot Password requested for unknown email: %s\n", req.Email)
+			return c.JSON(fiber.Map{
+				"message": "If the email exists in our system, a password recovery link has been sent.",
+			})
+		}
+
+		// 2. Call Zitadel with the actual User ID
+		err = zitadel.RequestPasswordReset(ctx, userId)
+		if err != nil {
+			fmt.Printf("❌ Zitadel password reset request failed: %v\n", err)
+		}
+
+		return c.JSON(fiber.Map{
+			"message": "If the email exists in our system, a password recovery link has been sent.",
+		})
+	})
+
+	// 🎯 16. Complete Password Reset
+	auth.Post("/reset-password", func(c *fiber.Ctx) error {
+		ctx := c.UserContext()
+
+		var req struct {
+			Email       string `json:"email"`
+			ResetCode   string `json:"code"`
+			NewPassword string `json:"new_password"`
+		}
+		if err := c.BodyParser(&req); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+		}
+
+		// 1. Grab the User ID from the local database
+		var userId string
+		err := database.Pool.QueryRow(ctx, "SELECT id FROM users WHERE email = $1", req.Email).Scan(&userId)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request parameters"})
+		}
+
+		// 2. Submit the code and new password directly to Zitadel
+		err = zitadel.SetNewPasswordWithCode(ctx, userId, req.ResetCode, req.NewPassword)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"error": fmt.Sprintf("Failed to reset password: %v", err),
+			})
+		}
+
+		return c.JSON(fiber.Map{
+			"message": "Password successfully updated! You can now log in.",
+		})
+	})
+	// 🎯 17. Phone Number Login via WhatsApp OTP (WHAPI Gateway)
+	auth.Post("/phone/send-otp", func(c *fiber.Ctx) error {
+		var req struct {
+			Phone string `json:"phone"`
+		}
+		if err := c.BodyParser(&req); err != nil || req.Phone == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A valid phone number is required"})
+		}
+
+		normalizedPhone := services.NormalizePhone(req.Phone)
+		if len(normalizedPhone) < 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Phone number looks invalid"})
+		}
+
+		if onCooldown, _ := services.IsOtpOnCooldown(normalizedPhone); onCooldown {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "Please wait before requesting another code"})
+		}
+
+		otp, err := generateNumericOTP(6)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to generate verification code"})
+		}
+
+		if err := services.StorePhoneOTP(normalizedPhone, otp, 5*time.Minute); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to cache verification code"})
+		}
+
+		if err := services.SendWhatsAppOTP(normalizedPhone, otp); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to dispatch WhatsApp message"})
+		}
+
+		return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Verification code sent via WhatsApp"})
+	})
+
+	auth.Post("/phone/verify-otp", func(c *fiber.Ctx) error {
+		ctx := c.UserContext()
+
+		var req struct {
+			Phone string `json:"phone"`
+			Code  string `json:"code"`
+		}
+		if err := c.BodyParser(&req); err != nil || req.Phone == "" || len(req.Code) != 6 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Phone number and 6-digit code are required"})
+		}
+
+		normalizedPhone := services.NormalizePhone(req.Phone)
+
+		valid, err := services.VerifyAndConsumePhoneOTP(normalizedPhone, req.Code)
+		if err != nil || !valid {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Invalid or expired verification code"})
+		}
+
+		// JIT Provisioning by phone — placeholder email guarantees the NOT NULL/UNIQUE
+		// constraint on `email` is satisfied without touching that column's schema.
+		placeholderEmail := fmt.Sprintf("phone_%s@phone.local", normalizedPhone)
+		newUserId := fmt.Sprintf("usr_%d", time.Now().UnixNano())
+
+		upsertQuery := `
+        INSERT INTO users (id, email, phone_number, is_verified, onboarding_completed, created_at, updated_at)
+        VALUES ($1, $2, $3, TRUE, FALSE, NOW(), NOW())
+        ON CONFLICT (phone_number)
+        DO UPDATE SET updated_at = NOW()
+        RETURNING id, email`
+
+		var userId, userEmail string
+		err = database.Pool.QueryRow(ctx, upsertQuery, newUserId, placeholderEmail, normalizedPhone).Scan(&userId, &userEmail)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to synchronize phone identity"})
+		}
+
+		if err := GenerateLocalToken(c, userId, userEmail); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to handle security vectors"})
+		}
+
+		return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Phone verification successful"})
+	})
+
+	auth.Get("/admin/test-rbac",
+		middleware.ProtectedRoute(),
+		middleware.RequireRole("admin"),
+		func(c *fiber.Ctx) error {
+			return c.JSON(fiber.Map{"message": "Authorized as Admin"})
+		})
 }
 
 func GenerateLocalToken(c *fiber.Ctx, userId, email string) error {
@@ -904,4 +1136,18 @@ func GenerateRecoveryCodes(count int) ([]string, []string) {
 		hashedCodes[i] = fmt.Sprintf("%x", hash)
 	}
 	return plainCodes, hashedCodes
+}
+
+func generateNumericOTP(length int) (string, error) {
+	const digits = "0123456789"
+	otp := make([]byte, length)
+	max := big.NewInt(int64(len(digits)))
+	for i := range otp {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		otp[i] = digits[n.Int64()]
+	}
+	return string(otp), nil
 }

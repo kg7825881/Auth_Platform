@@ -93,6 +93,7 @@ func (s *ZitadelService) VerifyTOTP(ctx context.Context, userId, code string) er
 func (s *ZitadelService) ProvisionUser(ctx context.Context, email, password string) (*models.User, error) {
 	url := fmt.Sprintf("%s/v2beta/users/human", s.BaseURL)
 
+	// Inside ProvisionUser in zitadel.go
 	payload := map[string]interface{}{
 		"username": email,
 		"profile": map[string]interface{}{
@@ -103,6 +104,7 @@ func (s *ZitadelService) ProvisionUser(ctx context.Context, email, password stri
 			"email":           email,
 			"isEmailVerified": true,
 		},
+		// 🎯 Ensure this flag is set to true to allow MFA/Password settings
 		"password": map[string]interface{}{
 			"password":       password,
 			"changeRequired": false,
@@ -130,6 +132,8 @@ func (s *ZitadelService) ProvisionUser(ctx context.Context, email, password stri
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Printf("❌ ProvisionUser Zitadel rejection [%d]: %s\n", resp.StatusCode, string(body))
 		return nil, fmt.Errorf("identity platform rejected provision loop with status code: %d", resp.StatusCode)
 	}
 
@@ -334,4 +338,144 @@ func (s *ZitadelService) RemoveUserTOTP(ctx context.Context, userId string) erro
 	}
 
 	return nil
+}
+
+// 🎯 RequestPasswordReset asks Zitadel to generate a reset code and send the recovery email.
+func (s *ZitadelService) RequestPasswordReset(ctx context.Context, userId string) error {
+	url := fmt.Sprintf("%s/v2beta/users/%s/password_reset", s.BaseURL, userId)
+
+	// 🎯 FIX: Tell ZITADEL to build the blue button using our custom Next.js URL
+	// ZITADEL will automatically swap {{.Code}} for the real 6-digit code!
+	payload := map[string]interface{}{
+		"sendLink": map[string]interface{}{
+			"urlTemplate": "http://localhost:3000/reset-password?code={{.Code}}",
+		},
+	}
+
+	jsonBody, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to serialize password reset payload: %w", err)
+	}
+
+	// Notice we are passing the jsonBody here instead of 'nil'
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBody))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", s.APIKey))
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("network failure routing reset request to Zitadel: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("Zitadel rejected password reset dispatch with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	return nil
+}
+
+// 🎯 SetNewPasswordWithCode consumes the emailed code and assigns the new password in Zitadel.
+func (s *ZitadelService) SetNewPasswordWithCode(ctx context.Context, userId, code, newPassword string) error {
+	// Zitadel V2 endpoint to verify the code and set the new password simultaneously
+	url := fmt.Sprintf("%s/v2beta/users/%s/password", s.BaseURL, userId)
+
+	payload := map[string]interface{}{
+		"verificationCode": code,
+		"newPassword": map[string]interface{}{
+			"password":       newPassword,
+			"changeRequired": false,
+		},
+	}
+
+	jsonBody, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to serialize password update payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBody))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", s.APIKey))
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("network failure routing password update to Zitadel: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("Zitadel rejected code verification with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	return nil
+}
+
+func (z *ZitadelService) GetUserByEmail(ctx context.Context, email string) (*models.User, error) {
+	url := fmt.Sprintf("%s/v2beta/users", z.BaseURL)
+
+	// ✅ v2beta requires POST with a JSON body for user search
+	body := map[string]interface{}{
+		"queries": []map[string]interface{}{
+			{
+				"emailQuery": map[string]interface{}{
+					"emailAddress": email,
+					"method":       "TEXT_QUERY_METHOD_EQUALS",
+				},
+			},
+		},
+	}
+
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBody))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+z.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	fmt.Printf("🔍 GetUserByEmail response [%d]: %s\n", resp.StatusCode, string(respBody))
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Zitadel user search failed with status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var result struct {
+		Result []struct {
+			UserID string `json:"userId"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, err
+	}
+
+	if len(result.Result) == 0 {
+		return nil, fmt.Errorf("user not found in Zitadel for email: %s", email)
+	}
+
+	return &models.User{ID: result.Result[0].UserID}, nil
 }
