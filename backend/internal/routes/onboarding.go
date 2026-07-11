@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/kg7825881/clerk-clone/internal/config"
 	"github.com/kg7825881/clerk-clone/internal/database"
 )
@@ -210,18 +211,54 @@ func verifyOnboardingHandler(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to finalize account in core database"})
 	}
 
-	// 6. Cleanup (Burn the tokens)
-	// We immediately delete the OTP and Staged Data from Redis so it can never be used in a replay attack.
+	// ==========================================
+	// 6. GENERATE MOCK JWT SESSION (NEW)
+	// ==========================================
+	claims := jwt.MapClaims{
+		"sub":   mockZitadelUserID,
+		"email": email,
+		"role":  "admin",
+		"exp":   time.Now().Add(time.Duration(config.Envs.AccessTokenExpireMinutes) * time.Minute).Unix(),
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(config.Envs.SecretKey))
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to generate session"})
+	}
+
+	// 7. SET HTTP-ONLY COOKIES
+	// We set both access_token and refresh_token to satisfy your Axios interceptors
+	c.Cookie(&fiber.Cookie{
+		Name:     "access_token",
+		Value:    tokenString,
+		Expires:  time.Now().Add(time.Duration(config.Envs.AccessTokenExpireMinutes) * time.Minute),
+		HTTPOnly: true,
+		Secure:   false, // Set to true in production (requires HTTPS)
+		SameSite: "Lax",
+		Path:     "/",
+	})
+
+	c.Cookie(&fiber.Cookie{
+		Name:     "refresh_token",
+		Value:    tokenString, // Mocking the refresh token with the same JWT for now
+		Expires:  time.Now().Add(time.Hour * 24 * 7),
+		HTTPOnly: true,
+		Secure:   false,
+		SameSite: "Lax",
+		Path:     "/",
+	})
+
+	// 8. Cleanup (Burn the tokens)
 	database.RedisClient.Del(ctx, redisOTPKey, redisDataKey)
 
-	// 7. Return Success
+	// 9. Return Success
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
-		"message": "Verification successful. Identity committed to core.",
+		"message": "Verification successful. Session established.",
 		"user": fiber.Map{
 			"id":       mockZitadelUserID,
 			"username": username,
 			"email":    email,
-			"use_case": useCase,
 		},
 	})
 }

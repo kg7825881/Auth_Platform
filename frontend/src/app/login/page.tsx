@@ -6,7 +6,6 @@ import OTPForm from './OTPForm';
 import Link from "next/link";
 
 export default function AuthPage() {
-  const [isSignUp, setIsSignUp] = useState(false);
   const [authMode, setAuthMode] = useState<'password' | 'phone'>('password');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -30,25 +29,16 @@ export default function AuthPage() {
     setError('');
     setMessage('');
     try {
-      if (isSignUp) {
-        const res = await api.post('/auth/register', { email, password });
-        if (res.status === 201) {
-          setMessage('Account provisioned successfully! Please sign in.');
-          setIsSignUp(false);
-          setPassword('');
+      const res = await api.post('/auth/login', { email, password });
+      if (res.status === 206) {
+        alert("Adaptive Security Triggered: " + res.data.message);
+        return;
+      }
+      if (res.status === 200) {
+        if (res.data.token) {
+          localStorage.setItem('access_token', res.data.token);
         }
-      } else {
-        const res = await api.post('/auth/login', { email, password });
-        if (res.status === 206) {
-          alert("Adaptive Security Triggered: " + res.data.message);
-          return;
-        }
-        if (res.status === 200) {
-          if (res.data.token) {
-            localStorage.setItem('access_token', res.data.token);
-          }
-          window.location.href = '/dashboard';
-        }
+        window.location.href = '/dashboard';
       }
     } catch (err: any) {
       setError(err.response?.data?.error || 'An authentication error occurred.');
@@ -98,12 +88,8 @@ export default function AuthPage() {
       ) : (
         <div className="bg-gray-800 p-8 rounded-2xl border border-gray-700 w-full max-w-md shadow-2xl">
           <div className="text-center mb-8">
-            <h1 className="text-2xl font-bold text-gray-100">
-              {isSignUp ? 'Create an Account' : 'Welcome Back'}
-            </h1>
-            <p className="text-sm text-gray-400 mt-2">
-              {isSignUp ? 'Provision your secure workspace.' : 'Sign in to access your platform.'}
-            </p>
+            <h1 className="text-2xl font-bold text-gray-100">Welcome Back</h1>
+            <p className="text-sm text-gray-400 mt-2">Sign in to access your platform.</p>
           </div>
 
           <button
@@ -171,27 +157,27 @@ export default function AuthPage() {
                   <label className="block text-sm font-medium text-gray-300 mb-1">Password</label>
                   <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full p-2.5 bg-gray-900 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-indigo-500 transition" required />
                 </div>
-                {/* 🎯 NEW PLACEMENT: Inside the form, just above the button */}
-                {!isSignUp && (
-                  <div className="flex justify-end w-full mt-1 mb-4">
-                    <Link 
-                      href="/forgot-password" 
-                      className="text-sm text-blue-500 hover:text-blue-400 hover:underline"
-                    >
-                      Forgot Password?
-                    </Link>
-                  </div>
-                )}
+                
+                <div className="flex justify-end w-full mt-1 mb-4">
+                  <Link 
+                    href="/forgot-password" 
+                    className="text-sm text-blue-500 hover:text-blue-400 hover:underline"
+                  >
+                    Forgot Password?
+                  </Link>
+                </div>
+
                 <button type="submit" disabled={loading} className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg transition disabled:opacity-50 mt-2">
-                  {loading ? 'Processing...' : isSignUp ? 'Create Account' : 'Sign In'}
+                  {loading ? 'Processing...' : 'Sign In'}
                 </button>
               </form>
 
+              {/* 🎯 UPDATED FOOTER: Directs new users to the multi-step Onboarding flow */}
               <div className="mt-6 text-center text-sm text-gray-400">
-                {isSignUp ? "Already have an account? " : "New to the platform? "}
-                <button onClick={() => { setIsSignUp(!isSignUp); setError(''); setMessage(''); }} className="text-indigo-400 font-bold hover:text-indigo-300 transition">
-                  {isSignUp ? 'Sign in instead' : 'Create an account'}
-                </button>
+                New to the platform?{' '}
+                <Link href="/onboarding" className="text-indigo-400 font-bold hover:text-indigo-300 transition">
+                  Create an account
+                </Link>
               </div>
             </>
           )}

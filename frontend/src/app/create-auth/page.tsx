@@ -37,8 +37,8 @@ export default function CreateAuthWizard() {
   const [currentStep, setCurrentStep] = useState(1);
   const [previewTab, setPreviewTab] = useState<'signin' | 'signup'>('signup');
   
-  // Verification State
   const [verificationEmail, setVerificationEmail] = useState('');
+  const [isOtpSent, setIsOtpSent] = useState(false);
   const [verificationCode, setVerificationCode] = useState<string[]>(['', '', '', '', '', '']);
   const [isVerifying, setIsVerifying] = useState(false);
 
@@ -64,13 +64,60 @@ export default function CreateAuthWizard() {
   const nextStep = () => setCurrentStep(prev => prev + 1);
   const prevStep = () => setCurrentStep(prev => prev - 1);
 
-  const handleVerifyOTP = () => {
+  const handleSendCode = async () => {
+    if (!verificationEmail) return;
+    
+    try {
+      const response = await fetch('http://localhost:8000/api/v1/onboard/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: verificationEmail,
+          password: "SecurePassword123!", 
+          name: "Khushi Gupta",           
+          city: "Ghaziabad",              
+          state: "UP",                    
+          phone: "555-0000",
+          use_case: "developer"           
+        })
+      });
+
+      if (response.ok) {
+        setIsOtpSent(true);
+      } else {
+        console.error("Failed to start onboarding");
+      }
+    } catch (error) {
+      console.error("API connection error:", error);
+    }
+  };
+
+  const handleVerifyOTP = async () => {
     setIsVerifying(true);
-    // Simulate backend API call
-    setTimeout(() => {
+    
+    try {
+      const response = await fetch('http://localhost:8000/api/v1/onboard/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: verificationEmail,
+          otp: verificationCode.join('')
+        })
+      });
+
+      if (response.ok) {
+        // Verification successful, move to final step
+        setCurrentStep(5); 
+      } else {
+        alert("Invalid or expired OTP code.");
+      }
+    } catch (error) {
+      console.error("API connection error:", error);
+    } finally {
       setIsVerifying(false);
-      setCurrentStep(5); // Move to final success/integration step
-    }, 1500);
+    }
   };
 
   const handleCodeChange = (index: number, value: string) => {
@@ -94,6 +141,7 @@ export default function CreateAuthWizard() {
       const response = await fetch('http://localhost:8000/api/v1/instances', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           appName: config.appName,
           environment: config.environment,
@@ -276,7 +324,7 @@ export default function CreateAuthWizard() {
               </p>
 
               <div className="w-full space-y-4 text-left">
-                {!verificationEmail ? (
+                {!isOtpSent ? (
                    <div>
                     <label className="block text-sm font-medium text-slate-400 mb-1">Your Email Address</label>
                     <div className="flex gap-2">
@@ -287,7 +335,10 @@ export default function CreateAuthWizard() {
                         placeholder="admin@company.com"
                         className="flex-1 bg-slate-950 border border-slate-800 rounded-lg py-3 px-4 text-white focus:outline-none focus:border-indigo-500 transition-all"
                       />
-                      <button onClick={() => setVerificationEmail(verificationEmail || 'test@test.com')} className="bg-slate-800 hover:bg-slate-700 text-white px-4 rounded-lg font-medium transition-colors">
+                      <button 
+                        onClick={handleSendCode} 
+                        className="bg-slate-800 hover:bg-slate-700 text-white px-4 rounded-lg font-medium transition-colors"
+                      >
                         Send Code
                       </button>
                     </div>

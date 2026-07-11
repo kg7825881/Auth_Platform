@@ -39,6 +39,7 @@ func main() {
 	routes.RegisterTenantRoutes(apiV1)
 	routes.SetupOnboardingRoutes(apiV1)
 	apiV1.Post("/instances", routes.CreateAuthInstanceHandler)
+	apiV1.Get("/instances", routes.GetAuthInstancesHandler)
 
 	app.Get("/api/v1/health", func(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{
