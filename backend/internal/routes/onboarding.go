@@ -2,263 +2,251 @@ package routes
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/big"
+	"net/http"
+	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/kg7825881/clerk-clone/internal/config"
 	"github.com/kg7825881/clerk-clone/internal/database"
 )
 
-// OnboardStartRequest represents the data collected from Steps 1 & 2 of the wizard
 type OnboardStartRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"` // We will stage this temporarily
-	Name     string `json:"name"`
-	City     string `json:"city"`
-	State    string `json:"state"`
-	Phone    string `json:"phone"`
-	UseCase  string `json:"use_case"` // developer, student, enterprise
+	Email     string `json:"email"`
+	Password  string `json:"password"`
+	FirstName string `json:"firstName"`
+	LastName  string `json:"lastName"`
+	Name      string `json:"name"`
+	City      string `json:"city"`
+	State     string `json:"state"`
+	Phone     string `json:"phone"`
+	UseCase   string `json:"use_case"`
 }
 
-// OnboardVerifyRequest represents the payload for the OTP verification
-type OnboardVerifyRequest struct {
+type OnboardVerifyPhoneRequest struct {
 	Email string `json:"email"`
 	OTP   string `json:"otp"`
 }
 
-func SetupOnboardingRoutes(router fiber.Router) {
-	onboardGroup := router.Group("/onboard")
-
-	// POST /api/v1/onboard/start -> Step 1: Capture data, generate username, send OTP
-	onboardGroup.Post("/start", startOnboardingHandler)
-
-	// POST /api/v1/onboard/verify -> Step 2: Validate OTP and finalize account creation
-	onboardGroup.Post("/verify", verifyOnboardingHandler)
+type OnboardVerifyRequest struct {
+	Email           string `json:"email"`
+	Username        string `json:"username"`
+	UseCase         string `json:"useCase"`
+	DiscoverySource string `json:"discoverySource"`
 }
 
-func startOnboardingHandler(c *fiber.Ctx) error {
+func SetupOnboardingRoutes(router fiber.Router) {
+	onboardGroup := router.Group("/onboard")
+	onboardGroup.Post("/start", StartOnboardingHandler)
+	onboardGroup.Post("/verify-phone", VerifyPhoneOTPHandler)
+	onboardGroup.Post("/verify", VerifyOnboardingHandler)
+}
+
+// 1. START ONBOARDING: Stages data and triggers Twilio SMS OTP
+func StartOnboardingHandler(c *fiber.Ctx) error {
 	var req OnboardStartRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request payload"})
 	}
 
-	// 1. Basic Validation
-	if req.Email == "" || req.Password == "" || req.Name == "" {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Email, Password, and Name are strictly required"})
+	if req.FirstName == "" && req.Name != "" {
+		parts := strings.Fields(req.Name)
+		if len(parts) > 0 {
+			req.FirstName = parts[0]
+			if len(parts) > 1 {
+				req.LastName = strings.Join(parts[1:], " ")
+			}
+		}
+	}
+	fullName := strings.TrimSpace(fmt.Sprintf("%s %s", req.FirstName, req.LastName))
+
+	if req.Email == "" || req.Password == "" || req.Phone == "" || fullName == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Email, Password, Phone, and Name are required"})
 	}
 
 	ctx := context.Background()
 
-	// 2. Auto-Generate Unique Username
-	username := generateUniqueUsername(req.Name, req.Email)
-
-	// In a production environment, you would run a quick SQL query here to ensure
-	// `username` doesn't already exist in Postgres. For safety, the 4 random digits make collisions rare.
-
-	// 3. Generate 6-Digit OTP
-	otpCode := generate6DigitOTP()
-
-	// 4. Stage Data in Redis (The "Waiting Room")
-	// We bundle everything they submitted + their new username into a JSON string
 	stagedData := map[string]interface{}{
-		"email":    req.Email,
-		"password": req.Password, // Note: In production, hash this with bcrypt before staging
-		"name":     req.Name,
-		"username": username,
-		"city":     req.City,
-		"state":    req.State,
-		"phone":    req.Phone,
-		"use_case": req.UseCase,
+		"email":      req.Email,
+		"password":   req.Password,
+		"first_name": req.FirstName,
+		"last_name":  req.LastName,
+		"name":       fullName,
+		"city":       req.City,
+		"state":      req.State,
+		"phone":      req.Phone,
+		"use_case":   req.UseCase,
 	}
 
 	stagedJSON, _ := json.Marshal(stagedData)
+	database.RedisClient.Set(ctx, fmt.Sprintf("onboard:data:%s", req.Email), stagedJSON, 20*time.Minute)
 
-	// Save the user data state in Redis for 15 minutes
-	redisDataKey := fmt.Sprintf("onboard:data:%s", req.Email)
-	err := database.RedisClient.Set(ctx, redisDataKey, stagedJSON, 15*time.Minute).Err()
+	// 📱 CALL TWILIO VERIFY ENGINE
+	err := sendTwilioOTP(req.Phone)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to stage user initialization data"})
+		log.Printf("❌ Twilio SDK Dispatch Error: %v\n", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to send SMS verification token via Twilio."})
 	}
 
-	// Save the OTP mapped to their email (using the configured expiration)
-	redisOTPKey := fmt.Sprintf("onboard:otp:%s", req.Email)
-	expiration := time.Duration(config.Envs.OTPExpirationMinutes) * time.Minute
-	err = database.RedisClient.Set(ctx, redisOTPKey, otpCode, expiration).Err()
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to generate security token"})
-	}
-
-	// 5. Send the OTP (Mocked for now)
-	// Here is where you would hook in SendGrid/Resend for Email, or your Whapi key for WhatsApp.
-	sendMockEmail(req.Email, otpCode)
-
-	// 6. Return success to the frontend wizard to proceed to the OTP input screen
-	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"message":  "Registration staged. OTP sent to inbox.",
-		"username": username, // Send it back so the frontend can display: "We generated this username for you!"
-		"email":    req.Email,
-	})
+	log.Printf("📟 Twilio verification token securely dispatched to: %s\n", req.Phone)
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Verification token sent to your phone."})
 }
 
-// generateUniqueUsername takes a real name (e.g. "John Doe") or email and makes "johndoe8492"
-func generateUniqueUsername(name string, email string) string {
-	// Lowercase and strip all non-alphanumeric characters
-	reg := regexp.MustCompile("[^a-zA-Z0-9]+")
-	base := reg.ReplaceAllString(strings.ToLower(name), "")
-
-	if base == "" {
-		// Fallback to email prefix if name parsing fails
-		parts := strings.Split(email, "@")
-		base = reg.ReplaceAllString(strings.ToLower(parts[0]), "")
+// 2. VERIFY PHONE OTP: Confirms code against Twilio Verify API
+func VerifyPhoneOTPHandler(c *fiber.Ctx) error {
+	var req OnboardVerifyPhoneRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid payload"})
 	}
 
-	// Generate a secure random 4 digit number (1000 - 9999)
-	n, err := rand.Int(rand.Reader, big.NewInt(9000))
+	ctx := context.Background()
+	stagedJSON, err := database.RedisClient.Get(ctx, fmt.Sprintf("onboard:data:%s", req.Email)).Result()
 	if err != nil {
-		return fmt.Sprintf("%s1024", base) // Safe fallback
+		return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "Session expired"})
 	}
 
-	return fmt.Sprintf("%s%d", base, n.Int64()+1000)
-}
+	var stagedData map[string]interface{}
+	json.Unmarshal([]byte(stagedJSON), &stagedData)
+	phone := stagedData["phone"].(string)
 
-// generate6DigitOTP generates a secure, cryptographically random 6 digit string
-func generate6DigitOTP() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(900000))
-	if err != nil {
-		return "123456" // Fallback if crypto/rand fails (rare)
+	// 🔍 CHECK CODE WITH TWILIO
+	isValid, err := checkTwilioOTP(phone, req.OTP)
+	if err != nil || !isValid {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Invalid or expired 6-digit code."})
 	}
-	return fmt.Sprintf("%06d", n.Int64()+100000)
+
+	database.RedisClient.Set(ctx, fmt.Sprintf("onboard:phone_verified:%s", req.Email), "true", 15*time.Minute)
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Phone number successfully authenticated."})
 }
 
-// sendMockEmail acts as a console-logger for testing until SMTP/Whapi is wired up
-func sendMockEmail(targetEmail string, otp string) {
-	log.Println("=====================================================")
-	log.Printf("📧 MOCK EMAIL DISPATCHED TO: %s\n", targetEmail)
-	log.Printf("🔐 YOUR VERIFICATION CODE IS: %s\n", otp)
-	log.Println("=====================================================")
-}
-
-// ==========================================
-// 🛡️ THE VERIFICATION ENGINE (STEP 2)
-// ==========================================
-
-func verifyOnboardingHandler(c *fiber.Ctx) error {
+// 3. FINAL VERIFY & PROFILE CREATION
+func VerifyOnboardingHandler(c *fiber.Ctx) error {
 	var req OnboardVerifyRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request payload"})
 	}
 
 	ctx := context.Background()
-
-	// 1. Verify OTP in Redis
-	redisOTPKey := fmt.Sprintf("onboard:otp:%s", req.Email)
-	storedOTP, err := database.RedisClient.Get(ctx, redisOTPKey).Result()
-	if err != nil || storedOTP != req.OTP {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Invalid or expired 6-digit verification code"})
+	verifiedFlag, err := database.RedisClient.Get(ctx, fmt.Sprintf("onboard:phone_verified:%s", req.Email)).Result()
+	if err != nil || verifiedFlag != "true" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Verification incomplete"})
 	}
 
-	// 2. Retrieve Staged Data from the "Waiting Room"
 	redisDataKey := fmt.Sprintf("onboard:data:%s", req.Email)
-	stagedJSON, err := database.RedisClient.Get(ctx, redisDataKey).Result()
-	if err != nil {
-		return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "Onboarding session expired. Please restart registration."})
-	}
+	stagedJSON, _ := database.RedisClient.Get(ctx, redisDataKey).Result()
 
 	var stagedData map[string]interface{}
-	if err := json.Unmarshal([]byte(stagedJSON), &stagedData); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to parse staged data"})
-	}
+	json.Unmarshal([]byte(stagedJSON), &stagedData)
 
-	// 3. Safe Extraction of Metadata
 	email := stagedData["email"].(string)
+	firstName, _ := stagedData["first_name"].(string)
+	lastName, _ := stagedData["last_name"].(string)
 	name := stagedData["name"].(string)
-	username := stagedData["username"].(string)
 	city := stagedData["city"].(string)
 	state := stagedData["state"].(string)
 	phone := stagedData["phone"].(string)
-	useCase := stagedData["use_case"].(string)
 
-	// 4. (Mock) ZITADEL Creation -> In Phase 4, we will wire up the real ZITADEL SDK here!
-	// For now, we simulate a successful ZITADEL creation by generating a mock ID.
-	mockZitadelUserID := fmt.Sprintf("usr_%s", username)
+	finalUsername := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
 
-	// 5. Commit to PostgreSQL
-	// We explicitly set CURRENT_TIMESTAMP for both created_at and updated_at
+	cleanUUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	mockZitadelUserID := fmt.Sprintf("usr_%s", cleanUUID)
+
+	// Persist context row to local database
 	query := `
-		INSERT INTO users (id, email, name, username, city, state, phone, use_case, onboarding_status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-		ON CONFLICT (email) DO UPDATE SET 
-			username = EXCLUDED.username,
-			city = EXCLUDED.city,
-			state = EXCLUDED.state,
-			phone = EXCLUDED.phone,
-			use_case = EXCLUDED.use_case,
-			onboarding_status = 'active',
-			updated_at = CURRENT_TIMESTAMP;
+		INSERT INTO users (id, email, first_name, last_name, name, username, city, state, phone, use_case, discovery_source, onboarding_status, is_phone_verified, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 	`
-
-	_, err = database.Pool.Exec(ctx, query, mockZitadelUserID, email, name, username, city, state, phone, useCase)
+	_, err = database.Pool.Exec(ctx, query, mockZitadelUserID, email, firstName, lastName, name, finalUsername, city, state, phone, req.UseCase, req.DiscoverySource)
 	if err != nil {
-		log.Printf("❌ Database Insertion Error: %v\n", err)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to finalize account in core database"})
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to write user row"})
 	}
 
-	// ==========================================
-	// 6. GENERATE MOCK JWT SESSION (NEW)
-	// ==========================================
 	claims := jwt.MapClaims{
 		"sub":   mockZitadelUserID,
 		"email": email,
-		"role":  "admin",
-		"exp":   time.Now().Add(time.Duration(config.Envs.AccessTokenExpireMinutes) * time.Minute).Unix(),
+		"exp":   time.Now().Add(time.Hour * 1).Unix(),
 	}
-
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(config.Envs.SecretKey))
+	tokenString, _ := token.SignedString([]byte(config.Envs.SecretKey))
+
+	c.Cookie(&fiber.Cookie{Name: "access_token", Value: tokenString, HTTPOnly: true, SameSite: "Lax", Path: "/"})
+	database.RedisClient.Del(ctx, redisDataKey, fmt.Sprintf("onboard:phone_verified:%s", req.Email))
+
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"message": "Workspace ready.", "user": fiber.Map{"id": mockZitadelUserID, "username": finalUsername}})
+}
+
+// --- Twilio REST Pipeline Functions ---
+
+func sendTwilioOTP(phoneNumber string) error {
+	accountSid := os.Getenv("TWILIO_ACCOUNT_SID")
+	authToken := os.Getenv("TWILIO_AUTH_TOKEN")
+	serviceSid := os.Getenv("TWILIO_VERIFY_SERVICE_SID")
+
+	apiURL := fmt.Sprintf("https://verify.twilio.com/v2/Services/%s/Verifications", serviceSid)
+
+	v := url.Values{}
+	v.Set("To", phoneNumber)
+	v.Set("Channel", "sms")
+
+	rb := strings.NewReader(v.Encode())
+	req, _ := http.NewRequest("POST", apiURL, rb)
+	req.SetBasicAuth(accountSid, authToken)
+	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to generate session"})
+		return err
 	}
+	defer resp.Body.Close()
 
-	// 7. SET HTTP-ONLY COOKIES
-	// We set both access_token and refresh_token to satisfy your Axios interceptors
-	c.Cookie(&fiber.Cookie{
-		Name:     "access_token",
-		Value:    tokenString,
-		Expires:  time.Now().Add(time.Duration(config.Envs.AccessTokenExpireMinutes) * time.Minute),
-		HTTPOnly: true,
-		Secure:   false, // Set to true in production (requires HTTPS)
-		SameSite: "Lax",
-		Path:     "/",
-	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("twilio rejected request with status: %d", resp.StatusCode)
+	}
+	return nil
+}
 
-	c.Cookie(&fiber.Cookie{
-		Name:     "refresh_token",
-		Value:    tokenString, // Mocking the refresh token with the same JWT for now
-		Expires:  time.Now().Add(time.Hour * 24 * 7),
-		HTTPOnly: true,
-		Secure:   false,
-		SameSite: "Lax",
-		Path:     "/",
-	})
+func checkTwilioOTP(phoneNumber, code string) (bool, error) {
+	accountSid := os.Getenv("TWILIO_ACCOUNT_SID")
+	authToken := os.Getenv("TWILIO_AUTH_TOKEN")
+	serviceSid := os.Getenv("TWILIO_VERIFY_SERVICE_SID")
 
-	// 8. Cleanup (Burn the tokens)
-	database.RedisClient.Del(ctx, redisOTPKey, redisDataKey)
+	apiURL := fmt.Sprintf("https://verify.twilio.com/v2/Services/%s/VerificationCheck", serviceSid)
 
-	// 9. Return Success
-	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
-		"message": "Verification successful. Session established.",
-		"user": fiber.Map{
-			"id":       mockZitadelUserID,
-			"username": username,
-			"email":    email,
-		},
-	})
+	v := url.Values{}
+	v.Set("To", phoneNumber)
+	v.Set("Code", code)
+
+	rb := strings.NewReader(v.Encode())
+	req, _ := http.NewRequest("POST", apiURL, rb)
+	req.SetBasicAuth(accountSid, authToken)
+	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	var data map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&data)
+
+	if status, ok := data["status"].(string); ok && status == "approved" {
+		return true, nil
+	}
+	return false, nil
+}
+
+func generateUniqueUsername(firstName, lastName, email string) string {
+	reg := regexp.MustCompile("[^a-zA-Z0-9]+")
+	return fmt.Sprintf("%s%s%s", reg.ReplaceAllString(strings.ToLower(firstName), ""), reg.ReplaceAllString(strings.ToLower(lastName), ""), uuid.New().String()[:4])
 }
